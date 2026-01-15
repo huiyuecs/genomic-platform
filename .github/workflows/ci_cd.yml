@@ -1,0 +1,215 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: 'Environment to deploy to'
+        required: true
+        default: 'preprod'
+        type: choice
+        options:
+          - preprod
+          - prod
+
+env:
+  AWS_REGION: us-east-1
+  ECR_REGISTRY: ${{ secrets.ECR_REGISTRY }}
+  ECR_REPOSITORY: genomic-platform
+  IMAGE_TAG: ${{ github.sha }}
+
+jobs:
+  build-and-push:
+    name: Build and Push Docker Images
+    runs-on: ubuntu-latest
+    outputs:
+      image_tag: ${{ env.IMAGE_TAG }}
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Login to Amazon ECR
+        id: login-ecr
+        uses: aws-actions/amazon-ecr-login@v2
+      
+      - name: Build and push control-plane image
+        working-directory: ./apps/control-plane
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY/control-plane:$IMAGE_TAG \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY/control-plane:latest \
+            --push \
+            .
+      
+      - name: Build and push worker image
+        working-directory: ./apps/worker
+        run: |
+          docker buildx build \
+            --platform linux/amd64 \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY/worker:$IMAGE_TAG \
+            --tag $ECR_REGISTRY/$ECR_REPOSITORY/worker:latest \
+            --push \
+            .
+      
+      - name: Save image metadata
+        run: |
+          echo "IMAGE_TAG=$IMAGE_TAG" >> $GITHUB_ENV
+          echo "Built and pushed images with tag: $IMAGE_TAG"
+
+  deploy-preprod:
+    name: Deploy to Pre-Production
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/develop' || github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'preprod')
+    environment:
+      name: preprod
+      url: http://${{ secrets.EC2_PREPROD_HOST }}:8000
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.EC2_PREPROD_HOST }} >> ~/.ssh/known_hosts
+      
+      - name: Deploy to pre-prod EC2
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            ${{ secrets.EC2_USER }}@${{ secrets.EC2_PREPROD_HOST }} << 'DEPLOY_EOF'
+            set -e
+            cd /opt/genomic-platform
+            export IMAGE_TAG=${{ env.IMAGE_TAG }}
+            export ECR_REGISTRY=${{ env.ECR_REGISTRY }}
+            export ECR_REPOSITORY=${{ env.ECR_REPOSITORY }}
+            ./deploy/deploy.sh preprod
+          DEPLOY_EOF
+      
+      - name: Health check pre-prod
+        run: |
+          for i in {1..30}; do
+            if ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ secrets.EC2_USER }}@${{ secrets.EC2_PREPROD_HOST }} \
+              "curl -f http://localhost:8000/readyz"; then
+              echo "Health check passed!"
+              exit 0
+            fi
+            echo "Health check attempt $i failed, retrying..."
+            sleep 5
+          done
+          echo "Health check failed after 30 attempts"
+          exit 1
+
+  deploy-prod:
+    name: Deploy to Production
+    needs: build-and-push
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main' || (github.event_name == 'workflow_dispatch' && github.event.inputs.environment == 'prod')
+    environment:
+      name: production
+      url: http://${{ secrets.EC2_PROD_HOST }}:8000
+    
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id: ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region: ${{ env.AWS_REGION }}
+      
+      - name: Setup SSH
+        run: |
+          mkdir -p ~/.ssh
+          echo "${{ secrets.EC2_SSH_KEY }}" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+          ssh-keyscan -H ${{ secrets.EC2_PROD_HOST }} >> ~/.ssh/known_hosts
+      
+      - name: Save current image tag for rollback
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            ${{ secrets.EC2_USER }}@${{ secrets.EC2_PROD_HOST }} << 'SAVE_EOF'
+            set -e
+            cd /opt/genomic-platform
+            if [ -f docker-compose.prod.yml ]; then
+              CURRENT_TAG=$(grep -oP 'image:\s*\S+:\K\S+' docker-compose.prod.yml | head -1 || echo "latest")
+              echo "$CURRENT_TAG" > .previous_image_tag
+              echo "Saved current image tag: $CURRENT_TAG"
+            fi
+          SAVE_EOF
+      
+      - name: Deploy to prod EC2
+        id: deploy
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            ${{ secrets.EC2_USER }}@${{ secrets.EC2_PROD_HOST }} << 'DEPLOY_EOF'
+            set -e
+            cd /opt/genomic-platform
+            export IMAGE_TAG=${{ env.IMAGE_TAG }}
+            export ECR_REGISTRY=${{ env.ECR_REGISTRY }}
+            export ECR_REPOSITORY=${{ env.ECR_REPOSITORY }}
+            ./deploy/deploy.sh prod
+          DEPLOY_EOF
+      
+      - name: Health check prod
+        run: |
+          for i in {1..30}; do
+            if ssh -i ~/.ssh/deploy_key \
+              -o StrictHostKeyChecking=no \
+              ${{ secrets.EC2_USER }}@${{ secrets.EC2_PROD_HOST }} \
+              "curl -f http://localhost:8000/readyz"; then
+              echo "Health check passed!"
+              exit 0
+            fi
+            echo "Health check attempt $i failed, retrying..."
+            sleep 5
+          done
+          echo "Health check failed after 30 attempts"
+          exit 1
+      
+      - name: Rollback on failure
+        if: failure()
+        run: |
+          echo "Deployment failed, initiating rollback..."
+          ssh -i ~/.ssh/deploy_key \
+            -o StrictHostKeyChecking=no \
+            ${{ secrets.EC2_USER }}@${{ secrets.EC2_PROD_HOST }} << 'ROLLBACK_EOF'
+            set -e
+            cd /opt/genomic-platform
+            ./deploy/rollback.sh prod
+          ROLLBACK_EOF
